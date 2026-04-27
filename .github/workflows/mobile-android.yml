@@ -1,0 +1,158 @@
+name: Android Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch: {}
+
+# actions: write is required for the cleanup step that deletes older artifacts
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build-android:
+    name: Build kField arm64-android APK
+    runs-on: [self-hosted, linux, x64, kcube-ai-server]
+    timeout-minutes: 360  # free-tier hard cap is 6 h; we want to know if we hit it
+
+    env:
+      triplet: arm64-android
+      APP_NAME: kField
+      APP_PACKAGE_NAME: com.kfield.app
+      APP_ICON: kfield_logo
+      # Set after checkout — points into the mounted source tree inside the build container
+      APP_ICON_PATH: /usr/src/qfield/branding
+      CACHE_DIR: /home/kcube-ai/kfield-dev/vcpkg-cache
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show runner sizing
+        run: |
+          echo "CPUs: $(nproc)"
+          echo "Memory:"; free -h
+          echo "Disk:"; df -h / /home
+          echo "Docker storage root:"; docker info 2>/dev/null | grep -E 'Docker Root|Storage Driver'
+
+      # No actions/cache needed — on this self-hosted runner the vcpkg cache
+      # (CACHE_DIR) and Docker image layers live persistently on host disk
+      # between runs, which is faster than GHA's object-store-backed cache.
+
+      # ---------- keystore setup ----------
+      - name: Decode CI debug keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::ANDROID_DEBUG_KEYSTORE_BASE64 secret is not set. Create it in Settings → Secrets → Actions."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > kfield-ci-debug.keystore
+          ls -la kfield-ci-debug.keystore
+          # Sanity check — keystore file should be ~2 KB
+          file_size=$(stat -c%s kfield-ci-debug.keystore)
+          if [ "$file_size" -lt 500 ]; then
+            echo "::error::Decoded keystore is too small (${file_size} bytes). Check the base64 secret was copied correctly."
+            exit 1
+          fi
+
+      # ---------- build ----------
+      - name: Build APK via ./scripts/build.sh
+        run: |
+          echo "Starting build at $(date -Is)"
+          ./scripts/build.sh
+          echo "Build finished at $(date -Is)"
+
+      - name: Locate APK
+        id: locate-apk
+        run: |
+          APK_PATH="build-arm64-android/src/app/android-build/kfield.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "::error::APK not found at expected path $APK_PATH"
+            ls -la build-arm64-android/src/app/android-build/ || true
+            exit 1
+          fi
+          echo "apk_path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          ls -la "$APK_PATH"
+          sha256sum "$APK_PATH"
+
+      # ---------- re-sign with CI debug keystore (so every CI build has a stable signature) ----------
+      - name: Re-sign APK with CI keystore
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEYSTORE_PASSWORD }}
+          KEY_ALIAS:         ${{ secrets.ANDROID_DEBUG_KEY_ALIAS }}
+          KEY_PASSWORD:      ${{ secrets.ANDROID_DEBUG_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::One of ANDROID_DEBUG_KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD secrets is missing."
+            exit 1
+          fi
+          APK="${{ steps.locate-apk.outputs.apk_path }}"
+          # Use apksigner from inside the qfield_and_dev Docker image (already built)
+          docker run --rm -v "$PWD:/w" -w /w qfield_and_dev \
+            /android-sdk/build-tools/35.0.1/apksigner sign \
+              --ks kfield-ci-debug.keystore \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass "pass:$KEYSTORE_PASSWORD" \
+              --key-pass "pass:$KEY_PASSWORD" \
+              --out kfield-ci-signed.apk \
+              "$APK"
+          docker run --rm -v "$PWD:/w" -w /w qfield_and_dev \
+            /android-sdk/build-tools/35.0.1/apksigner verify --print-certs kfield-ci-signed.apk
+          sha256sum kfield-ci-signed.apk
+
+      # ---------- publish ----------
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kfield-${{ github.sha }}
+          path: kfield-ci-signed.apk
+          retention-days: 14
+          if-no-files-found: error
+
+      # ---------- prune older artifacts — "keep only the latest" policy ----------
+      # Runs AFTER the upload step, so we never end up with zero artifacts even
+      # if the current run is the one being kept. Filters by artifact-name prefix
+      # so other workflows in this repo aren't affected. Best-effort (continue-on-error).
+      - name: Delete older kfield-* artifacts
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO:     ${{ github.repository }}
+          RUN_ID:   ${{ github.run_id }}
+        run: |
+          set -u
+          echo "Pruning kfield-* artifacts older than current run ($RUN_ID)..."
+          curl -sfH "Authorization: token $GH_TOKEN"                -H "Accept: application/vnd.github+json"                "https://api.github.com/repos/$REPO/actions/artifacts?per_page=100"             > /tmp/artifacts.json
+          python3 - <<'PY' >/tmp/delete-ids.txt
+          import json, os
+          current = int(os.environ["RUN_ID"])
+          data = json.load(open("/tmp/artifacts.json"))
+          for a in data.get("artifacts", []):
+              if a["name"].startswith("kfield-") and a["workflow_run"]["id"] != current:
+                  print(a["id"], a["name"])
+          PY
+          count=0
+          while IFS=' ' read -r aid aname; do
+              [ -z "$aid" ] && continue
+              code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE                      -H "Authorization: token $GH_TOKEN"                      "https://api.github.com/repos/$REPO/actions/artifacts/$aid")
+              if [ "$code" = "204" ]; then
+                  echo "  deleted: $aname (id=$aid)"
+                  count=$((count+1))
+              else
+                  echo "  FAILED to delete $aname (id=$aid, http=$code)"
+              fi
+          done </tmp/delete-ids.txt
+          echo "Total deleted: $count"
+
+      # ---------- safety cleanup (keystore never sticks around) ----------
+      - name: Scrub keystore from workspace
+        if: always()
+        run: |
+          rm -f kfield-ci-debug.keystore
+          # Overwrite freed blocks as best-effort defense in depth
+          shred -u kfield-ci-signed.apk 2>/dev/null || true

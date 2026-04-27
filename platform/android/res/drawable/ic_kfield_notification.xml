@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Small notification icon for kField. Android 5+ renders the small icon
+  as a white-on-system-tint silhouette derived from the ALPHA channel only —
+  any colors here are ignored. This file is therefore pure white-on-transparent
+  and must stay that way (do not add color paths or gradients).
+
+  Shape: kField map-pin silhouette with the inner GPS-disc punched out via
+  evenOdd fill, plus a solid centre dot.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+        android:width="24dp"
+        android:height="24dp"
+        android:viewportWidth="64"
+        android:viewportHeight="64">
+
+    <path android:fillColor="#FFFFFFFF"
+          android:fillType="evenOdd"
+          android:pathData="M32,2 C17.64,2 6,13.64 6,28 C6,48 32,62 32,62 C32,62 58,48 58,28 C58,13.64 46.36,2 32,2 Z M22,26 a10,10 0 1,0 20,0 a10,10 0 1,0 -20,0 Z"/>
+
+    <path android:fillColor="#FFFFFFFF"
+          android:pathData="M29,26 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0 Z"/>
+</vector>
